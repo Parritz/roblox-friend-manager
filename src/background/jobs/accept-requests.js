@@ -159,7 +159,7 @@ async function acceptQueued(ctx, processed, { watch }) {
 			await commit();
 		}
 	} catch (err) {
-		if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+		if (isAbort(err) || err.kind === 'auth') throw err;
 	}
 
 	if (pending === 0) return { accepted: 0, declined: 0, paused: false, stuck: 0 };
@@ -200,7 +200,7 @@ async function acceptQueued(ctx, processed, { watch }) {
 					try {
 						details = (await api.getUsersById([id], signal)).get(id);
 					} catch (err) {
-						if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+						if (isAbort(err) || err.kind === 'auth') throw err;
 						log('warn', `Could not look up requester ${id}: ${err.message}`);
 					}
 				}
@@ -244,7 +244,7 @@ async function acceptQueued(ctx, processed, { watch }) {
 					sameCodeRun = 0;
 					lastCode = null;
 				} catch (err) {
-					if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+					if (isAbort(err) || err.kind === 'auth') throw err;
 
 					// A listed request can disappear before we act on it. This is
 					// an item to skip, not evidence that subsequent actions will fail.
@@ -310,7 +310,7 @@ async function acceptQueued(ctx, processed, { watch }) {
 		try {
 			left = await api.getPendingRequestCount(signal);
 		} catch (err) {
-			if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+			if (isAbort(err) || err.kind === 'auth') throw err;
 			log('warn', `Could not verify the remaining request count: ${err.message}`);
 		}
 

@@ -10,9 +10,7 @@ import * as store from '../shared/storage.js';
 import { UserCache } from '../shared/user-cache.js';
 import { Limiter } from './limiter.js';
 import { RobloxApi } from './roblox-api.js';
-import { Roproxy } from './roproxy.js';
 import { isAbort } from './errors.js';
-import { transportMode, resetTransport } from './transport.js';
 import { runAcceptJob } from './jobs/accept-requests.js';
 import { scanUnfriendTargets, drainUnfriendQueue } from './jobs/unfriend.js';
 import { runAutoTrimJob, trimPlan } from './jobs/auto-trim.js';
@@ -29,8 +27,6 @@ let api = null;
 /** One instance, shared by the keep-list and both jobs. Survives worker eviction
  *  through chrome.storage.local; see shared/user-cache.js. */
 let userCache = null;
-/** Mirror for session-free endpoints. Rebuilt when the setting changes. */
-let proxy = null;
 
 /** Non-null while a job loop is actually executing in this worker instance. */
 let activeJob = null;
@@ -40,25 +36,19 @@ async function services() {
 	const settings = await store.getSettings();
 	if (!limiter) limiter = new Limiter(settings);
 	if (!userCache) userCache = await UserCache.open();
-	if (!proxy) proxy = new Roproxy(settings.useProxyForPublic);
 	if (!api) {
 		api = new RobloxApi(limiter, {
 			maxRetries: settings.maxRetries,
 			cache: userCache,
-			proxy,
 			onEvent: (e) => {
-				if (e.type === 'ratelimit') onRateLimited(e.waitMs, e.rateLimit, e.kind, e.paceKey, e.switched);
+				if (e.type === 'ratelimit') onRateLimited(e.waitMs, e.rateLimit, e.kind, e.paceKey);
 				// Full request trace, visible in the service-worker console.
 				if (e.type === 'response') console.debug('[RFM]', e.status, e.method, e.url);
 			},
 		});
 	}
-	// The toggle takes effect on the next call, without rebuilding the client. A
-	// per-proxy session write-off is deliberately not undone by this: only a fresh
-	// worker retries a mirror that has already proved unreliable.
-	proxy.enabled = Boolean(settings.useProxyForPublic);
 
-	return { settings, limiter, api, cache: userCache, proxy };
+	return { settings, limiter, api, cache: userCache };
 }
 
 /** Persists whatever the last operation learned. Never worth failing a call over. */
@@ -95,7 +85,7 @@ async function log(level, message) {
 	await store.appendLog(level, message);
 }
 
-function onRateLimited(waitMs, rateLimit = null, kind = 'write', paceKey = 'write', switched = false) {
+function onRateLimited(waitMs, rateLimit = null, kind = 'write', paceKey = 'write') {
 	if (!pendingState) return;
 	const seconds = Math.ceil(waitMs / 1000);
 	// Each host's reads adapt separately, so name the one that actually moved.
@@ -109,15 +99,7 @@ function onRateLimited(waitMs, rateLimit = null, kind = 'write', paceKey = 'writ
 		Number.isFinite(rateLimit?.resetSeconds) ? `resets in ${rateLimit.resetSeconds}s` : null,
 		rateLimit?.limit ? `limit ${rateLimit.limit}` : null,
 	].filter(Boolean);
-	if (switched) {
-		store.appendLog(
-			'warn',
-			`Rate limited on ${what} - switched route (${pace}ms)` +
-				(budget.length ? ` [${budget.join(', ')}]` : '') +
-				'.'
-		);
-		return;
-	}
+
 	store.appendLog(
 		'warn',
 		`Rate limited - waiting ${seconds}s (${what} now ${pace}ms)` +
@@ -229,13 +211,8 @@ async function startJob(jobType, { confirmed = false, watch = false } = {}) {
 				state.message = `Stopped. ${summarize(state)}`;
 				await log('info', state.message);
 			} else if (err?.kind === 'auth') {
-				resetTransport();
 				state.status = STATUS.ERROR;
 				state.message = 'Not signed in to Roblox. Log in, then try again.';
-				await log('error', state.message);
-			} else if (err?.kind === 'notab') {
-				state.status = STATUS.PAUSED;
-				state.message = 'Open a roblox.com tab, then press Start again.';
 				await log('error', state.message);
 			} else {
 				state.status = STATUS.ERROR;
@@ -302,7 +279,7 @@ async function trimWithinJob(parentState) {
 		if (!me?.id) return false;
 		count = await client.getFriendCount(me.id);
 	} catch (err) {
-		if (isAbort(err) || err?.kind === 'auth' || err?.kind === 'notab') throw err;
+		if (isAbort(err) || err?.kind === 'auth') throw err;
 		console.warn('[RFM] trim check during accept failed:', err?.message || err);
 		return false;
 	}
@@ -338,7 +315,7 @@ async function trimWithinJob(parentState) {
 		await runAutoTrimJob(subCtx);
 		await log('info', 'Auto-trim finished - accepting friend requests again.');
 	} catch (err) {
-		if (isAbort(err) || err?.kind === 'auth' || err?.kind === 'notab') throw err;
+		if (isAbort(err) || err?.kind === 'auth') throw err;
 		// A failed trim is not a reason to disarm the watch the user switched on.
 		await log('warn', `Auto-trim failed: ${err?.message || err}. Still watching for requests.`);
 	} finally {
@@ -374,7 +351,7 @@ async function maybeAutoTrim() {
 		if (!me?.id) return;
 		count = await client.getFriendCount(me.id);
 	} catch (err) {
-		if (err?.kind === 'auth' || err?.kind === 'notab') return; // nothing to do while signed out
+		if (err?.kind === 'auth') return; // nothing to do while signed out
 		console.warn('[RFM] auto-trim count check failed:', err?.message || err);
 		return;
 	}
@@ -444,7 +421,7 @@ async function handle(msg) {
 				keepList: await store.getKeepList(),
 				settings: await store.getSettings(),
 				capabilities: { declineFilteredRequests: true },
-				transport: transportMode(),
+				transport: 'direct',
 			};
 
 		case MSG.START_JOB:
@@ -471,7 +448,7 @@ async function handle(msg) {
 		case MSG.WHOAMI: {
 			const { api: client } = await services();
 			const me = await client.getAuthenticatedUser();
-			return { user: me, transport: transportMode() };
+			return { user: me, transport: 'direct' };
 		}
 
 		case MSG.LIST_FRIENDS: {
@@ -538,8 +515,6 @@ async function handle(msg) {
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-	// Ignore the content script's own traffic.
-	if (msg?.type === MSG.PROXY_FETCH) return undefined;
 	handle(msg)
 		.then(sendResponse)
 		.catch((err) => sendResponse({ error: String(err?.message || err), kind: err?.kind }));
@@ -554,7 +529,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.runtime.onStartup.addListener(() => {
-	resetTransport();
 	resumeIfNeeded();
 	syncAutoTrimAlarm().catch(() => {});
 });

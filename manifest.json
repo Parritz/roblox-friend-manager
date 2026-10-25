@@ -9,16 +9,13 @@
 		"48": "assets/icon-48.png",
 		"128": "assets/icon-128.png"
 	},
-	"permissions": ["storage", "alarms", "scripting", "cookies", "declarativeNetRequestWithHostAccess"],
-	"host_permissions": [
-		"*://*.roblox.com/*",
-		"https://delicate-frost-56e9.parritz.workers.dev/*",
-		"https://gentle-poetry-8595.parritz.workers.dev/*",
-		"https://young-violet-d81f.parritz.workers.dev/*",
-		"https://jolly-darkness-8177.parritz.workers.dev/*",
-		"https://proxy.projectsoda.com/*"
+	"permissions": [
+		"storage",
+		"alarms"
 	],
-	"optional_host_permissions": ["http://*/*", "https://*/*"],
+	"host_permissions": [
+		"*://*.roblox.com/*"
+	],
 	"content_security_policy": {
 		"extension_pages": "script-src 'self'; object-src 'self'; img-src 'self' data: https://*.rbxcdn.com https://*.roblox.com;"
 	},
@@ -36,13 +33,5 @@
 			"128": "assets/icon-128.png"
 		}
 	},
-	"options_page": "src/options/options.html",
-	"content_scripts": [
-		{
-			"matches": ["*://*.roblox.com/*"],
-			"js": ["src/content/fetch-proxy.js"],
-			"run_at": "document_idle",
-			"all_frames": false
-		}
-	]
+	"options_page": "src/options/options.html"
 }

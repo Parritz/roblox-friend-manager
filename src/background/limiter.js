@@ -138,12 +138,8 @@ export class Limiter {
 	 * @param {number|null} retryAfterMs value parsed from the Retry-After header, if any
 	 * @param {number|null} resetMs x-ratelimit-reset, in ms, if Roblox sent it
 	 * @param {string} key which pace key was rejected
-	 * @param {{global?:boolean}} [opts]
-	 *        `global: false` slows only this pace key - used when a session-free call
-	 *        is about to switch to the other route, so a proxy 429 doesn't park the
-	 *        origin attempt behind a multi-second pause.
 	 */
-	onRateLimit(retryAfterMs, resetMs = null, key = WRITE, { global = true } = {}) {
+	onRateLimit(retryAfterMs, resetMs = null, key = WRITE) {
 		this.rateLimitHits++;
 
 		// Only the rejected key slows down - users.roblox.com refusing a batch lookup
@@ -153,12 +149,10 @@ export class Limiter {
 		pace.base = Math.min(pace.base * GROW, this.ceil);
 
 		const fallback = Math.min(
-			BACKOFF_BASE_MS * 2 ** (global ? this._consecutive429 : 0),
+			BACKOFF_BASE_MS * 2 ** this._consecutive429,
 			BACKOFF_MAX_MS
 		);
 		const wait = retryAfterMs ?? fallback * (0.85 + Math.random() * 0.3);
-
-		if (!global) return wait;
 
 		this._consecutive429++;
 		this.pauseFor(wait);

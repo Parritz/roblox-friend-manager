@@ -123,7 +123,7 @@ export async function drainQueue(ctx) {
 			removed++;
 			log('info', `Removed ${label}`);
 		} catch (err) {
-			if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+			if (isAbort(err) || err.kind === 'auth') throw err;
 			if (err.kind === 'terminal') {
 				state.skipped++;
 				log('warn', `Skipped ${label}: ${err.message}`);
@@ -180,7 +180,7 @@ export async function drainUnfriendQueue(ctx) {
 		try {
 			remaining = await api.getFriendCount(userId, signal);
 		} catch (err) {
-			if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+			if (isAbort(err) || err.kind === 'auth') throw err;
 			log('warn', `Could not verify the remaining friend count: ${err.message}`);
 			return;
 		}

@@ -1,8 +1,4 @@
 // Message types and enums shared by the popup, options page and service worker.
-//
-// NOTE: src/content/fetch-proxy.js cannot import this file - content scripts are
-// not ES modules - so it hardcodes the one name it needs ("PROXY_FETCH"). If you
-// rename that key, rename it there too.
 
 export const MSG = {
 	GET_STATE: 'GET_STATE',
@@ -10,7 +6,6 @@ export const MSG = {
 	STOP_JOB: 'STOP_JOB',
 	RESET_STATE: 'RESET_STATE',
 	STATE_CHANGED: 'STATE_CHANGED',
-	PROXY_FETCH: 'PROXY_FETCH',
 	WHOAMI: 'WHOAMI',
 	LIST_FRIENDS: 'LIST_FRIENDS',
 	FRIENDS_CHUNK: 'FRIENDS_CHUNK',

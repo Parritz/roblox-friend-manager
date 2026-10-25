@@ -135,7 +135,7 @@ export async function runAutoTrimJob(ctx) {
 	try {
 		after = await api.getFriendCount(me.id, signal);
 	} catch (err) {
-		if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+		if (isAbort(err) || err.kind === 'auth') throw err;
 	}
 	log(
 		'info',

@@ -12,8 +12,7 @@ Roblox.
 
 ## Using it
 
-The extension never reads, copies or stores your `.ROBLOSECURITY` cookie. It uses the same session that's already there.<br/>
-Keep a roblox.com tab open; depending on your Chrome version it may need one.
+The extension never reads, copies or stores your `.ROBLOSECURITY` cookie. It sends requests directly to Roblox using your existing signed-in session.
 
 - **Start accepting friend requests** - a toggle. Accepts requests that pass your
   filters, paced, then stays armed: it keeps re-checking and accepts new requests as they arrive.

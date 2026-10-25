@@ -5,10 +5,8 @@
 // console scripts (legacy/unaddfriends.js), which were proven against live
 // Roblox. The control flow around them is not.
 
-import { getTransport, sendWithoutCredentials, NoRobloxTabError } from './transport.js';
-import { ApiError, AbortError, isAbort, sleep } from './errors.js';
-import { PROXY_TIMEOUT_MS } from './roproxy.js';
-import { ensureProxyAuthHeaders } from './credentials.js';
+import { send } from './transport.js';
+import { ApiError, AbortError, isAbort } from './errors.js';
 
 const FRIENDS = 'https://friends.roblox.com/v1';
 const USERS = 'https://users.roblox.com/v1';
@@ -120,7 +118,7 @@ async function emitCards(onBatch, session, batch) {
 	try {
 		await onBatch(session.pick(batch));
 	} catch (err) {
-		if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+		if (isAbort(err) || err.kind === 'auth') throw err;
 		console.warn('[RFM] cards onBatch callback threw:', err?.message || err);
 	}
 }
@@ -145,34 +143,6 @@ function parseJson(text) {
 	}
 }
 
-/**
- * Wait up to `timeoutMs` for a proxy response. On timeout, return immediately so
- * the caller can use roblox.com, but leave the proxy fetch running - aborting it
- * would cancel a cold start that is otherwise about to finish warming the worker.
- */
-async function raceProxySend(send, request, timeoutMs, signal) {
-	let timedOut = false;
-	const proxyPromise = send(request).then(
-		(res) => {
-			if (timedOut && res && !res.networkError && res.status >= 200 && res.status < 300) {
-				console.info('[RFM] proxy responded after timeout - worker likely warm now.');
-			}
-			return res;
-		},
-		(err) => ({ networkError: String(err?.message || err) })
-	);
-
-	const winner = await Promise.race([
-		proxyPromise,
-		sleep(timeoutMs, signal).then(() => {
-			timedOut = true;
-			return { timedOut: true, networkError: `proxy timeout after ${timeoutMs}ms` };
-		}),
-	]);
-
-	return winner;
-}
-
 function firstError(res) {
 	const body = parseJson(res.text);
 	const err = body?.errors?.[0];
@@ -194,15 +164,13 @@ export class RobloxApi {
 	 * @param {{maxRetries?:number, onEvent?:(e:object)=>void,
 	 *          cache?:import('../shared/user-cache.js').UserCache|null}} [opts]
 	 *        `cache` is shared with every other caller, so a name the unfriend job
-	 *        looked up is one the keep-list no longer has to. `proxy` is the optional
-	 *        public API mirror for session-free endpoints.
+	 *        looked up is one the keep-list no longer has to.
 	 */
-	constructor(limiter, { maxRetries = 3, onEvent = () => {}, cache = null, proxy = null } = {}) {
+	constructor(limiter, { maxRetries = 3, onEvent = () => {}, cache = null } = {}) {
 		this.limiter = limiter;
 		this.maxRetries = maxRetries;
 		this.onEvent = onEvent;
 		this.cache = cache;
-		this.proxy = proxy;
 
 		// Learned lazily from the 403 Roblox uses to reject an unstamped POST.
 		// There is deliberately no "primer" request - the old code POSTed to
@@ -216,182 +184,41 @@ export class RobloxApi {
 	}
 
 	/**
-	 * @param {{method?:string, json?:object|null, signal?:AbortSignal, kind?:'read'|'write',
-	 *          sessionFree?:boolean, proxyAuth?:boolean, preferOrigin?:boolean}} [opts]
-	 *        `kind` picks which limiter pace gates the call. It is not derived from
-	 *        the method: POST /v1/users is a bulk *lookup*, while the only real
-	 *        mutations are unfriend and accept-friend-request. Defaults to 'write',
-	 *        so a call site that forgets to say ends up cautious rather than fast.
-	 *
-	 *        `sessionFree` - name/avatar lookups: proxies without cookies/CSRF.
-	 *        `proxyAuth` - accept/unfriend: owned proxies with .ROBLOSECURITY + CSRF.
-	 *        Friends list reads stay on roblox.com either way.
-	 *        `preferOrigin` tries Roblox first for filter details and declines,
-	 *        retaining proxies as fallback without waiting for their cold starts.
+	 * `kind` selects the limiter pace. Bulk lookups use 'read' even for POSTs;
+	 * friend mutations use the default 'write' pace.
+	 * @param {string} url
+	 * @param {{method?:string, json?:object|null, signal?:AbortSignal, kind?:'read'|'write'}} [opts]
 	 */
-	async request(url, opts = {}) {
-		const wantProxy = (opts.sessionFree || opts.proxyAuth) && this.proxy?.usable;
-		if (wantProxy) {
-			const routes = this.proxy.routesFor(url);
-			if (opts.preferOrigin) {
-				routes.sort((a, b) => Number(a.viaProxy) - Number(b.viaProxy));
-			}
-			if (routes.length) {
-				const [primary, ...rest] = routes;
-				try {
-					return await this._send(primary.url, {
-						...opts,
-						viaProxy: primary.viaProxy,
-						routeId: primary.id,
-						alternates: rest,
-					});
-				} catch (err) {
-					// Only the user's own Stop is allowed to end things here. Anything else
-					// on a proxy path - including a 401 or a 403, which a public endpoint
-					// has no business returning - means that mirror is misbehaving, so try
-					// remaining routes (usually roblox.com) once more if _send didn't.
-					if (isAbort(err)) throw err;
-					// A real Roblox item/auth error should reach the job immediately.
-					if (!primary.viaProxy && (err.kind === 'terminal' || err.kind === 'auth')) throw err;
-					if (primary.viaProxy || opts.preferOrigin) {
-						if (primary.viaProxy) this.proxy.noteFailure(primary.id, primary.url, err);
-						const leftover = rest.filter((r) => r.id === 'origin' || r.viaProxy);
-						for (const next of leftover) {
-							try {
-								return await this._send(next.url, {
-									...opts,
-									viaProxy: next.viaProxy,
-									routeId: next.id,
-								});
-							} catch (inner) {
-								if (isAbort(inner)) throw inner;
-								if (next.viaProxy) this.proxy.noteFailure(next.id, next.url, inner);
-								else throw inner;
-							}
-						}
-					}
-					throw err;
-				}
-			}
-		}
-		return this._send(url, opts);
-	}
-
-	async _send(
-		url,
-		{
-			method = 'GET',
-			json = null,
-			signal,
-			kind = 'write',
-			viaProxy = false,
-			routeId = null,
-			alternates = null,
-			proxyAuth = false,
-			sessionFree = false,
-		} = {}
-	) {
+	async request(url, { method = 'GET', json = null, signal, kind = 'write' } = {}) {
 		let attempt = 0;
 		let csrfRetries = 0;
 		let consecutive429 = 0;
-		let key = paceKey(url, kind);
-		const multiRoute = Array.isArray(alternates) && alternates.length > 0;
-		/** @type {import('./roproxy.js').ProxyRoute[]} */
-		let alts = multiRoute ? [...alternates] : [];
-		let currentRoute = routeId || (viaProxy ? url : 'origin');
-		// Authenticated proxy calls need the session on the worker; session-free must not.
-		const authedProxy = Boolean(proxyAuth) && !sessionFree;
+		const key = paceKey(url, kind);
 
 		for (;;) {
 			if (signal?.aborted) throw new AbortError();
 
 			const headers = { accept: 'application/json, text/plain, */*' };
 			if (method !== 'GET') {
-				// CSRF is required for mutations on both roblox.com and owned proxies.
-				// Session-free mirrors never see it.
-				if (this.csrf && (!viaProxy || authedProxy)) headers['x-csrf-token'] = this.csrf;
+				// Roblox requires a CSRF token for mutations.
+				if (this.csrf) headers['x-csrf-token'] = this.csrf;
 				if (json !== null) headers['content-type'] = 'application/json';
 			}
-			const request = { url, method, headers, body: json === null ? null : JSON.stringify(json) };
+			const request = { url, method, headers, signal, body: json === null ? null : JSON.stringify(json) };
 
 			let res;
 			try {
-				if (viaProxy && authedProxy) {
-					const ok = await ensureProxyAuthHeaders();
-					if (!ok) {
-						// No cookie to forward - skip straight to the next route (usually origin).
-						if (alts.length) {
-							const next = alts.shift();
-							url = next.url;
-							viaProxy = next.viaProxy;
-							currentRoute = next.id;
-							key = paceKey(url, kind);
-							attempt = 0;
-							consecutive429 = 0;
-							continue;
-						}
-						throw new ApiError('auth', 'Not signed in to Roblox.');
-					}
-				}
-				// Owned-proxy hosts always go direct from the service worker. Session-free
-				// omits credentials; authed mutations get .ROBLOSECURITY via DNR rules.
-				const send = viaProxy ? sendWithoutCredentials : await getTransport();
-				res = await this.limiter.run(
-					() =>
-						viaProxy
-							? raceProxySend(
-									send,
-									request,
-									this.proxy?.timeoutFor(currentRoute) ?? PROXY_TIMEOUT_MS,
-									signal
-								)
-							: send(request),
-					signal,
-					key
-				);
+				res = await this.limiter.run(() => send(request), signal, key);
 			} catch (err) {
 				if (isAbort(err)) throw err;
-				if (err instanceof NoRobloxTabError) throw new ApiError('notab', err.message);
 				if (err instanceof ApiError) throw err;
 				res = { networkError: String(err?.message || err) };
 			}
 
 			// --- transport-level failure -------------------------------------
 			if (!res || res.networkError) {
-				// Proxy too slow: move on immediately. Leave the request running so a
-				// cold start can still warm the worker for a later probe.
-				if (res?.timedOut && alts.length) {
-					this.proxy?.noteTimeout(currentRoute, url);
-					const next = alts.shift();
-					url = next.url;
-					viaProxy = next.viaProxy;
-					currentRoute = next.id;
-					key = paceKey(url, kind);
-					attempt = 0;
-					consecutive429 = 0;
-					continue;
-				}
-				if (res?.timedOut && viaProxy) {
-					this.proxy?.noteTimeout(currentRoute, url);
-					throw Object.assign(new ApiError('network', res.networkError), { timedOut: true });
-				}
 				console.warn('[RFM]', method, url, '-> transport error:', res?.networkError);
 				if (++attempt > this.maxRetries) {
-					if (viaProxy && alts.length) {
-						this.proxy?.noteFailure(
-							currentRoute,
-							url,
-							new Error(res?.networkError || 'network')
-						);
-						const next = alts.shift();
-						url = next.url;
-						viaProxy = next.viaProxy;
-						currentRoute = next.id;
-						key = paceKey(url, kind);
-						attempt = 0;
-						consecutive429 = 0;
-						continue;
-					}
 					throw new ApiError('network', res?.networkError || 'No response from Roblox.');
 				}
 				this.limiter.pauseFor(Math.min(1000 * 2 ** attempt, 60000));
@@ -410,7 +237,6 @@ export class RobloxApi {
 			// --- success ------------------------------------------------------
 			if (status >= 200 && status < 300) {
 				this.limiter.onSuccess(key);
-				if (multiRoute || viaProxy) this.proxy?.noteSuccess(currentRoute);
 				return parseJson(res.text);
 			}
 
@@ -420,36 +246,10 @@ export class RobloxApi {
 				const retryAfterMs = parseRetryAfter(res.retryAfter);
 				const resetMs = Number.isFinite(info?.resetSeconds) ? info.resetSeconds * 1000 : null;
 
-				// Session-free multi-route: switch to the next path immediately instead of
-				// parking behind a global pause while another budget is still free.
-				if (alts.length) {
-					const waitMs = this.limiter.onRateLimit(retryAfterMs, resetMs, key, {
-						global: false,
-					});
-					this.proxy?.noteRateLimit(currentRoute, waitMs);
-					this.onEvent({
-						type: 'ratelimit',
-						waitMs,
-						url,
-						rateLimit: info,
-						kind,
-						paceKey: key,
-						switched: true,
-					});
-					const next = alts.shift();
-					url = next.url;
-					viaProxy = next.viaProxy;
-					currentRoute = next.id;
-					key = paceKey(url, kind);
-					consecutive429 = 0;
-					continue;
-				}
-
 				if (++consecutive429 > MAX_CONSECUTIVE_429) {
 					throw new ApiError('network', 'Still rate limited after many retries.', { status });
 				}
 				const waitMs = this.limiter.onRateLimit(retryAfterMs, resetMs, key);
-				if (multiRoute || viaProxy) this.proxy?.noteRateLimit(currentRoute, waitMs);
 				this.onEvent({ type: 'ratelimit', waitMs, url, rateLimit: info, kind, paceKey: key });
 				continue; // never drop the item - retry it in place
 			}
@@ -467,24 +267,6 @@ export class RobloxApi {
 
 			// --- session is gone ---------------------------------------------------
 			if (status === 401) {
-				// On an owned proxy a 401 often means the cookie didn't forward - try
-				// roblox.com before declaring the whole session dead.
-				if (viaProxy && alts.length) {
-					this.proxy?.noteFailure(
-						currentRoute,
-						url,
-						Object.assign(new Error('Unauthorized via proxy'), { status: 401 })
-					);
-					const next = alts.shift();
-					url = next.url;
-					viaProxy = next.viaProxy;
-					currentRoute = next.id;
-					key = paceKey(url, kind);
-					attempt = 0;
-					consecutive429 = 0;
-					csrfRetries = 0;
-					continue;
-				}
 				throw new ApiError('auth', 'Not signed in to Roblox.', { status });
 			}
 
@@ -500,21 +282,6 @@ export class RobloxApi {
 			// --- Roblox is having a moment --------------------------------------------
 			if (status >= 500) {
 				if (++attempt > this.maxRetries) {
-					if (viaProxy && alts.length) {
-						this.proxy?.noteFailure(
-							currentRoute,
-							url,
-							Object.assign(new Error(`HTTP ${status}`), { status })
-						);
-						const next = alts.shift();
-						url = next.url;
-						viaProxy = next.viaProxy;
-						currentRoute = next.id;
-						key = paceKey(url, kind);
-						attempt = 0;
-						consecutive429 = 0;
-						continue;
-					}
 					throw new ApiError('network', `Roblox returned ${status}.`, { status });
 				}
 				this.limiter.pauseFor(Math.min(1000 * 2 ** attempt, 60000));
@@ -571,8 +338,7 @@ export class RobloxApi {
 				const user = await this.request(`${USERS}/users/${id}`, {
 					signal,
 					kind: 'read',
-					sessionFree: true,
-					preferOrigin: true,
+
 				});
 				const uid = Number(pickKey(user, ['id', 'userId']));
 				if (!Number.isFinite(uid)) continue;
@@ -582,7 +348,7 @@ export class RobloxApi {
 				map.set(uid, { id: uid, name, displayName, created });
 				if (name) this.cache?.putName(uid, name, displayName);
 			} catch (err) {
-				if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+				if (isAbort(err) || err.kind === 'auth') throw err;
 				console.warn('[RFM] GET /v1/users/' + id, 'failed:', err.message);
 			}
 		}
@@ -593,7 +359,7 @@ export class RobloxApi {
 		return this.request(`${FRIENDS}/users/${userId}/accept-friend-request`, {
 			method: 'POST',
 			signal,
-			proxyAuth: true,
+
 		});
 	}
 
@@ -601,8 +367,7 @@ export class RobloxApi {
 		return this.request(`${FRIENDS}/users/${userId}/decline-friend-request`, {
 			method: 'POST',
 			signal,
-			proxyAuth: true,
-			preferOrigin: true,
+
 		});
 	}
 
@@ -610,7 +375,7 @@ export class RobloxApi {
 		return this.request(`${FRIENDS}/users/${userId}/unfriend`, {
 			method: 'POST',
 			signal,
-			proxyAuth: true,
+
 		});
 	}
 
@@ -646,7 +411,7 @@ export class RobloxApi {
 		try {
 			expected = await this.getFriendCount(userId, signal);
 		} catch (err) {
-			if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+			if (isAbort(err) || err.kind === 'auth') throw err;
 			console.warn('[RFM] /friends/count failed:', err.message);
 		}
 
@@ -658,7 +423,7 @@ export class RobloxApi {
 				try {
 					await onPage(records, expected);
 				} catch (err) {
-					if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+					if (isAbort(err) || err.kind === 'auth') throw err;
 					console.warn('[RFM] friends onPage callback threw:', err?.message || err);
 				}
 			}
@@ -711,7 +476,7 @@ export class RobloxApi {
 				console.warn('[RFM] /friends returned an unexpected shape, falling back:', data);
 			}
 		} catch (err) {
-			if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+			if (isAbort(err) || err.kind === 'auth') throw err;
 			// Used to be swallowed silently, which is how the "User 293778114" rows
 			// got all the way to the UI with nobody able to say why.
 			console.warn('[RFM] /friends failed, falling back to /friends/find:', err.message);
@@ -836,7 +601,6 @@ export class RobloxApi {
 		for (const record of records) this.cache.noteSeen(record.id);
 	}
 
-
 	/**
 	 * Best-effort batch name fill for records from /friends/find, which carry ids
 	 * only. Mutates and returns `records`. Never throws for lookup failures - an
@@ -872,7 +636,7 @@ export class RobloxApi {
 					this.cache?.putName(user.id, user.name, user.displayName);
 				}
 			} catch (err) {
-				if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+				if (isAbort(err) || err.kind === 'auth') throw err;
 				console.warn('[RFM] get-profiles failed for a batch of', batch.length, '-', err.message);
 			}
 		}
@@ -887,14 +651,14 @@ export class RobloxApi {
 					json: { userIds: batch, excludeBannedUsers: false },
 					signal,
 					kind: 'read',
-					sessionFree: true,
+
 				});
 				for (const user of data?.data || []) {
 					applyDetails(byId.get(Number(user.id)), user);
 					this.cache?.putName(user.id, user.name, user.displayName);
 				}
 			} catch (err) {
-				if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+				if (isAbort(err) || err.kind === 'auth') throw err;
 				console.warn('[RFM] name lookup failed for a batch of', batch.length, '-', err.message);
 			}
 		}
@@ -987,9 +751,8 @@ export class RobloxApi {
 	}
 
 	/**
-	 * The bulk lookup the Roblox friends page itself makes. Public - no cookie and
-	 * no CSRF - so it proxies session-free like every other lookup here, and it
-	 * lives on apis.roblox.com, which means both a separate Roblox quota from
+	 * The bulk lookup the Roblox friends page itself makes. It lives on
+	 * apis.roblox.com, which means both a separate Roblox quota from
 	 * users.roblox.com and a separate limiter pace key (see paceKey).
 	 *
 	 * Throws rather than returning empty, so callers can fall through to /v1/users.
@@ -1007,7 +770,7 @@ export class RobloxApi {
 			json: { userIds: ids, fields: PROFILE_FIELDS },
 			signal,
 			kind: 'read',
-			sessionFree: true,
+
 		});
 		const rows = data?.profileDetails;
 		if (!Array.isArray(rows) || !rows.length) {
@@ -1039,7 +802,7 @@ export class RobloxApi {
 				`${users.length} of ${batch.length} named`
 			);
 		} catch (err) {
-			if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+			if (isAbort(err) || err.kind === 'auth') throw err;
 			session.step('POST get-profiles', false, describe(err));
 		}
 	}
@@ -1056,7 +819,7 @@ export class RobloxApi {
 				json: { userIds: batch, excludeBannedUsers: false },
 				signal,
 				kind: 'read',
-				sessionFree: true,
+
 			});
 			const rows = data?.data || [];
 			for (const user of rows) {
@@ -1070,7 +833,7 @@ export class RobloxApi {
 					(rows.length ? '' : ` (body: ${JSON.stringify(data).slice(0, 120)})`)
 			);
 		} catch (err) {
-			if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+			if (isAbort(err) || err.kind === 'auth') throw err;
 			session.step('POST /v1/users', false, describe(err));
 		}
 	}
@@ -1091,7 +854,7 @@ export class RobloxApi {
 				const user = await this.request(`${USERS}/users/${id}`, {
 					signal,
 					kind: 'read',
-					sessionFree: true,
+
 				});
 				if (user?.id) {
 					applyDetails(session.cards.get(Number(user.id)), user);
@@ -1101,7 +864,7 @@ export class RobloxApi {
 					lastError = `200 but no id in body for ${id}`;
 				}
 			} catch (err) {
-				if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+				if (isAbort(err) || err.kind === 'auth') throw err;
 				lastError = `${id}: ${describe(err)}`;
 			}
 		}
@@ -1122,7 +885,7 @@ export class RobloxApi {
 			const data = await this.request(
 				`${THUMBNAILS}/users/avatar-headshot` +
 					`?userIds=${batch.join(',')}&size=48x48&format=Png&isCircular=false`,
-				{ signal, kind: 'read', sessionFree: true }
+				{ signal, kind: 'read' }
 			);
 			const rows = data?.data || [];
 			let withUrl = 0;
@@ -1144,7 +907,7 @@ export class RobloxApi {
 					(withUrl ? '' : ` (states: ${rows.map((r) => r.state).join(',') || 'none'})`)
 			);
 		} catch (err) {
-			if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+			if (isAbort(err) || err.kind === 'auth') throw err;
 			session.diagnostics.thumbsOk = false;
 			session.step('avatar-headshot', false, describe(err));
 		}
@@ -1243,7 +1006,7 @@ export class RobloxApi {
 					try {
 						await onPage(page, total);
 					} catch (err) {
-						if (isAbort(err) || err.kind === 'auth' || err.kind === 'notab') throw err;
+						if (isAbort(err) || err.kind === 'auth') throw err;
 						console.warn('[RFM] friends onPage callback threw:', err?.message || err);
 					}
 				}
@@ -1266,7 +1029,7 @@ export class RobloxApi {
 			json: { usernames, excludeBannedUsers: false },
 			signal,
 			kind: 'read',
-			sessionFree: true,
+
 		});
 		return (data?.data || []).map((u) => ({ id: u.id, name: u.name || String(u.id) }));
 	}

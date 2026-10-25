@@ -475,7 +475,6 @@ $('skipNewAccounts').addEventListener('change', syncAcceptAgeField);
 $('btn-save').addEventListener('click', async () => {
 	const settings = {
 		autoTrimEnabled: $('autoTrimEnabled').checked,
-		useProxyForPublic: $('useProxyForPublic').checked,
 		declineFilteredRequests: $('declineFilteredRequests').checked,
 		skipNewAccounts: $('skipNewAccounts').checked,
 		skipSameDisplayName: $('skipSameDisplayName').checked,
@@ -568,7 +567,6 @@ initTheme();
 	for (const field of COUNT_FIELDS) $(field).value = snapshot.settings[field];
 	for (const field of DELAY_FIELDS) $(field).value = snapshot.settings[field] / 1000;
 	$('autoTrimEnabled').checked = Boolean(snapshot.settings.autoTrimEnabled);
-	$('useProxyForPublic').checked = Boolean(snapshot.settings.useProxyForPublic);
 	$('declineFilteredRequests').checked = Boolean(snapshot.settings.declineFilteredRequests);
 	$('skipNewAccounts').checked = Boolean(snapshot.settings.skipNewAccounts);
 	$('skipSameDisplayName').checked = Boolean(snapshot.settings.skipSameDisplayName);

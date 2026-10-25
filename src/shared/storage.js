@@ -34,12 +34,6 @@ export const DEFAULT_SETTINGS = {
 	// Retries for 5xx / network errors before an item is marked failed.
 	maxRetries: 3,
 
-	// Route name/avatar lookups and accept/unfriend through the owned Workers
-	// proxies (with roblox.com failover). Lookups stay session-free; friend
-	// actions forward .ROBLOSECURITY + CSRF. Friends list reads never go through
-	// the proxy. See background/roproxy.js and credentials.js.
-	useProxyForPublic: true,
-
 	// Auto-trim keeps the friend count under a ceiling on its own. Off by default:
 	// it removes people without asking each time, so turning it on is a deliberate
 	// choice. The keep-list is always honoured. See background/jobs/auto-trim.js for
