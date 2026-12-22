@@ -1,7 +1,7 @@
 {
 	"manifest_version": 3,
 	"name": "Roblox Friend Manager",
-	"version": "1.0.0",
+	"version": "1.4.0",
 	"description": "Bulk-accept friend requests and bulk-unfriend on Roblox.",
 	"icons": {
 		"16": "assets/icon-16.png",
