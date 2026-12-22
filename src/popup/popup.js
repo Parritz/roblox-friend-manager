@@ -15,6 +15,8 @@ const el = {
 	accept: $('btn-accept'),
 	unfriend: $('btn-unfriend'),
 	keepNote: $('keep-note'),
+	unblock: $('btn-unblock'),
+	blacklistNote: $('blacklist-note'),
 	confirm: $('confirm'),
 	confirmText: $('confirm-text'),
 	confirmYes: $('btn-confirm'),
@@ -35,7 +37,10 @@ function send(message) {
 
 // -- rendering ---------------------------------------------------------------
 
-function render({ state, log, keepList, capabilities }) {
+/** Which job the confirm panel is asking about, as of the last render. */
+let confirmJob = JOB.UNFRIEND;
+
+function render({ state, log, keepList, blacklist = [], capabilities }) {
 	state = normalizeJobState(state);
 	const needsReload = !capabilities?.declineFilteredRequests;
 	$('update-notice').classList.toggle('hidden', !needsReload);
@@ -57,19 +62,35 @@ function render({ state, log, keepList, capabilities }) {
 	el.accept.classList.toggle('is-watching', accepting);
 	el.accept.disabled = (active && !accepting) || awaiting || (needsReload && !accepting);
 	el.unfriend.disabled = active || awaiting;
+	el.blacklistNote.textContent = `(keeping ${blacklist.length} blacklisted)`;
+	el.unblock.disabled = active || awaiting;
 
 	el.confirm.classList.toggle('hidden', !awaiting);
 	if (awaiting) {
-		el.confirmText.textContent =
-			`This will remove ${state.total} friend${state.total === 1 ? '' : 's'} ` +
-			`and keep ${state.keptCount}. This cannot be undone.`;
+		confirmJob = state.jobType === JOB.UNBLOCK ? JOB.UNBLOCK : JOB.UNFRIEND;
+		if (confirmJob === JOB.UNBLOCK) {
+			const unblocks = state.total - state.blockCount;
+			el.confirmText.textContent =
+				`This will unblock ${unblocks} user${unblocks === 1 ? '' : 's'} ` +
+				`and keep ${state.keptCount} blacklisted user${state.keptCount === 1 ? '' : 's'} blocked.` +
+				(state.blockCount
+					? ` It will also block ${state.blockCount} blacklisted user${state.blockCount === 1 ? '' : 's'} who ${state.blockCount === 1 ? "isn't" : "aren't"} blocked yet.`
+					: '');
+			el.confirmYes.textContent = state.total ? 'Yes, go ahead' : 'Nothing to do';
+		} else {
+			el.confirmText.textContent =
+				`This will remove ${state.total} friend${state.total === 1 ? '' : 's'} ` +
+				`and keep ${state.keptCount}. This cannot be undone.`;
+			el.confirmYes.textContent = 'Yes, remove them';
+		}
 	}
 
 	el.progress.classList.toggle('hidden', !active);
 	if (active) {
 		const attempted = state.done + state.declined + state.skipped + state.failed;
 
-		const counts = [`${state.done} ${state.jobType === JOB.ACCEPT ? 'accepted' : 'done'}`];
+		const doneLabel = { [JOB.ACCEPT]: 'accepted', [JOB.UNBLOCK]: 'unblocked/blocked' };
+		const counts = [`${state.done} ${doneLabel[state.jobType] || 'done'}`];
 		if (state.declined) counts.push(`${state.declined} declined`);
 		if (state.skipped) counts.push(`${state.skipped} skipped`);
 		if (state.failed) counts.push(`${state.failed} failed`);
@@ -98,7 +119,8 @@ function render({ state, log, keepList, capabilities }) {
 				: state.message || 'starting';
 			el.progressText.textContent = `Accepting paused · auto-trim: ${detail}`;
 		} else if (state.status === STATUS.SCANNING) {
-			el.progressText.textContent = 'Reading your friends list...';
+			el.progressText.textContent =
+				state.jobType === JOB.UNBLOCK ? 'Reading your blocked list...' : 'Reading your friends list...';
 		} else if (untilCheck > 0) {
 			el.progressText.textContent =
 				`Watching - next check in ${Math.ceil(untilCheck / 1000)}s  ·  ${counts.join(', ')}`;
@@ -201,8 +223,13 @@ el.unfriend.addEventListener('click', async () => {
 	refresh();
 });
 
+el.unblock.addEventListener('click', async () => {
+	await send({ type: MSG.START_JOB, jobType: JOB.UNBLOCK, confirmed: false });
+	refresh();
+});
+
 el.confirmYes.addEventListener('click', async () => {
-	await send({ type: MSG.START_JOB, jobType: JOB.UNFRIEND, confirmed: true });
+	await send({ type: MSG.START_JOB, jobType: confirmJob, confirmed: true });
 	refresh();
 });
 

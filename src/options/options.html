@@ -52,6 +52,43 @@
 
 			<section class="section">
 				<div class="section-head">
+					<h2>Blacklist</h2>
+					<span id="bl-count" class="sub"></span>
+				</div>
+				<p class="sub section-hint">
+					Ticked people stay blocked for good. "Unblock everyone" skips them, and
+					blocks any of them who aren't blocked yet. Friend requests from them are
+					always declined. Changes save as you make them.
+				</p>
+
+				<div id="bl-notice" class="notice hidden"></div>
+
+				<div class="list-tools">
+					<input id="bl-filter" type="search" placeholder="Filter by name, @username or ID" />
+					<button
+						id="bl-refresh"
+						class="icon-btn"
+						title="Refresh blocked list"
+						aria-label="Refresh blocked list"
+					>
+						<svg viewBox="0 0 24 24" aria-hidden="true">
+							<path d="M21 12a9 9 0 1 1-2.64-6.36" />
+							<path d="M21 3.5V9.5h-6" />
+						</svg>
+					</button>
+				</div>
+
+				<div id="bl-people" class="people"></div>
+
+				<div class="add-row">
+					<input id="bl-username-input" type="text" placeholder="Blacklist someone by username" />
+					<button id="bl-add" class="btn-primary">Add</button>
+					<span id="bl-status" class="sub"></span>
+				</div>
+			</section>
+
+			<section class="section">
+				<div class="section-head">
 					<h2>Pacing</h2>
 				</div>
 				<p class="sub section-hint">

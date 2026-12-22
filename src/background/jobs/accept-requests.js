@@ -109,12 +109,18 @@ function filterSummary(settings = {}) {
 async function acceptQueued(ctx, processed, { watch }) {
 	const { api, state, signal, log, commit } = ctx;
 	let settings;
+	/** Requests from these ids are always declined, whatever the filters say. */
+	let blacklistIds = new Set();
 	const syncFilters = async () => {
 		settings = ctx.readSettings ? await ctx.readSettings() : ctx.settings || {};
 		ctx.settings = settings;
+		const blacklist = ctx.readBlacklist ? await ctx.readBlacklist() : ctx.blacklist || [];
+		blacklistIds = new Set(blacklist.map((entry) => Number(entry.id)));
 		const key = JSON.stringify([
 			Boolean(settings.skipNewAccounts), Number(settings.minAccountAgeDays),
 			Boolean(settings.skipSameDisplayName), Boolean(settings.declineFilteredRequests),
+			// So someone left pending earlier is reconsidered once they're blacklisted.
+			[...blacklistIds].sort((a, b) => a - b),
 		]);
 		if (state.acceptFilterKey !== key) {
 			// A request left pending under old settings must be eligible for
@@ -191,8 +197,12 @@ async function acceptQueued(ctx, processed, { watch }) {
 
 				// Any confirmed match is enough to skip/decline. Fetch missing
 				// details only when needed, and act before looking up the next user.
+				// The blacklist is an explicit "never", so it skips the filters and the
+				// decline toggle alike: their request is declined, not left pending.
+				const blacklisted = blacklistIds.has(id);
+
 				let details;
-				const needsDetails = !skipReason(user, null, settings) && (
+				const needsDetails = !blacklisted && !skipReason(user, null, settings) && (
 					(settings.skipNewAccounts && createdMs(user) == null) ||
 					(settings.skipSameDisplayName && (!user.name || !user.displayName))
 				);
@@ -206,13 +216,15 @@ async function acceptQueued(ctx, processed, { watch }) {
 				}
 				const label = details?.name || user.name || `User ${id}`;
 
-				const reason = skipReason(user, details, settings);
+				const reason = blacklisted ? 'on your blacklist' : skipReason(user, details, settings);
 				const missingAge =
+					!blacklisted &&
 					settings.skipNewAccounts && createdMs(details) == null && createdMs(user) == null;
 				const missingNames =
+					!blacklisted &&
 					settings.skipSameDisplayName &&
 					(!(details?.name || user.name) || !(details?.displayName || user.displayName));
-				if ((reason && !settings.declineFilteredRequests) || (!reason && (missingAge || missingNames))) {
+				if ((reason && !blacklisted && !settings.declineFilteredRequests) || (!reason && (missingAge || missingNames))) {
 					state.skipped++;
 					remember(id);
 					log(
@@ -226,7 +238,7 @@ async function acceptQueued(ctx, processed, { watch }) {
 					continue;
 				}
 
-				const declining = Boolean(reason && settings.declineFilteredRequests);
+				const declining = blacklisted || Boolean(reason && settings.declineFilteredRequests);
 				try {
 					if (declining) {
 						await api.declineFriendRequest(id, signal);

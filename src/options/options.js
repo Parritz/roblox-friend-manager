@@ -542,6 +542,238 @@ $('btn-save').addEventListener('click', async () => {
 	flash($('save-status'), 'Saved. Filters apply on the next page or poll; pacing applies on the next job.', 6000);
 });
 
+// -- blacklist ----------------------------------------------------------------------
+//
+// The keep-list's mirror image for blocks: every currently blocked user plus
+// everyone already blacklisted, each a row whose tick means "never unblock".
+// Kept separate from the keep-list state above so neither can leak into the other.
+
+/** [{ id, name, displayName, avatarUrl, resolved, isBlocked }] */
+let blPeople = [];
+/** Ids currently ticked. The blacklist is exactly this set. */
+let blIds = new Set();
+let blLoaded = false;
+/** Whether the last load actually got the blocked list; gates the "not blocked" tag. */
+let blKnown = false;
+let blLoading = false;
+let blSaveTimer = null;
+
+function blUpsert(person) {
+	const existing = blPeople.findIndex((p) => p.id === person.id);
+	if (existing >= 0) blPeople[existing] = { ...blPeople[existing], ...person };
+	else blPeople.push(person);
+}
+
+function blSort() {
+	// Blacklisted first, so the people you care about don't get lost in a long list.
+	blPeople.sort(
+		(a, b) =>
+			Number(blIds.has(b.id)) - Number(blIds.has(a.id)) ||
+			(a.displayName || a.name || '').localeCompare(b.displayName || b.name || '')
+	);
+}
+
+function blQueueSave() {
+	clearTimeout(blSaveTimer);
+	blSaveTimer = setTimeout(async () => {
+		const blacklist = blPeople
+			.filter((person) => blIds.has(person.id))
+			.map((person) => ({ id: person.id, name: person.name, displayName: person.displayName }));
+		await send({ type: MSG.SAVE_BLACKLIST, blacklist });
+		flash($('bl-status'), 'Saved', 1600);
+	}, SAVE_DEBOUNCE_MS);
+}
+
+function blRow(person) {
+	const row = document.createElement('label');
+	row.className = 'user-row';
+	if (!person.resolved) row.classList.add('is-unresolved');
+
+	const box = document.createElement('input');
+	box.type = 'checkbox';
+	box.className = 'check';
+	box.checked = blIds.has(person.id);
+	box.addEventListener('change', () => {
+		if (box.checked) blIds.add(person.id);
+		else blIds.delete(person.id);
+		blUpdateCount();
+		blQueueSave();
+	});
+	row.appendChild(box);
+
+	const avatar = document.createElement('img');
+	avatar.className = 'avatar';
+	avatar.alt = '';
+	avatar.loading = 'lazy';
+	const src = person.avatarUrl || avatarCache.get(person.id);
+	if (src) avatar.src = src;
+	row.appendChild(avatar);
+
+	const text = document.createElement('span');
+	text.className = 'user-text';
+	const display = document.createElement('span');
+	display.className = 'user-display';
+	display.textContent = person.resolved
+		? person.displayName || person.name
+		: `Unknown user ${person.id}`;
+	const sub = document.createElement('span');
+	sub.className = 'user-sub';
+	sub.append(person.resolved ? `@${person.name}` : 'name unavailable', ' · ');
+	const id = document.createElement('span');
+	id.className = 'user-id';
+	id.textContent = person.id;
+	sub.appendChild(id);
+	text.append(display, sub);
+	row.appendChild(text);
+
+	if (blKnown && !person.isBlocked) {
+		const tag = document.createElement('span');
+		tag.className = 'tag';
+		tag.textContent = 'not blocked yet';
+		row.appendChild(tag);
+	}
+	return row;
+}
+
+function blRender() {
+	const list = $('bl-people');
+	list.replaceChildren();
+
+	if (!blLoaded && !blPeople.length) {
+		for (let i = 0; i < 3; i++) list.appendChild(skeletonRow());
+		return;
+	}
+
+	const query = $('bl-filter').value.trim().toLowerCase();
+	const visible = blPeople.filter(
+		(person) =>
+			!query ||
+			(person.name || '').toLowerCase().includes(query) ||
+			(person.displayName || '').toLowerCase().includes(query) ||
+			String(person.id).includes(query)
+	);
+
+	if (!visible.length) {
+		const empty = document.createElement('p');
+		empty.className = 'empty sub';
+		empty.textContent = blPeople.length
+			? 'Nobody matches that filter.'
+			: "You haven't blocked anyone. Blacklist someone by username below.";
+		list.appendChild(empty);
+	}
+	for (const person of visible) list.appendChild(blRow(person));
+	blUpdateCount();
+}
+
+function blUpdateCount() {
+	const blocked = blPeople.filter((p) => p.isBlocked).length;
+	$('bl-count').textContent = blKnown
+		? `${blIds.size} blacklisted of ${blocked} blocked`
+		: `${blIds.size} blacklisted`;
+}
+
+function blNotice(text, isError = false) {
+	const notice = $('bl-notice');
+	notice.classList.toggle('hidden', !text);
+	notice.classList.toggle('is-error', isError);
+	notice.textContent = text || '';
+}
+
+async function loadBlocked({ force = false } = {}) {
+	if (blLoading) return;
+	blLoading = true;
+	const refresh = $('bl-refresh');
+	refresh.classList.add('is-spinning');
+	refresh.disabled = true;
+	blLoaded = false;
+	blRender();
+
+	try {
+		const res = await send({ type: MSG.LIST_BLOCKED, refresh: force });
+		if (res?.error) throw new Error(res.error);
+		const blocked = res.blocked || [];
+		cacheAvatars(blocked);
+		for (const card of blocked) blUpsert({ ...card, isBlocked: true });
+
+		const blockedIds = new Set(blocked.map((card) => card.id));
+		for (const person of blPeople) person.isBlocked = blockedIds.has(person.id);
+		blPeople = blPeople.filter((person) => person.isBlocked || blIds.has(person.id));
+		blKnown = true;
+		blNotice('');
+	} catch (err) {
+		blKnown = false;
+		blNotice(`Could not load your blocked list: ${err.message}`, true);
+	} finally {
+		blLoaded = true;
+		blLoading = false;
+		refresh.classList.remove('is-spinning');
+		refresh.disabled = false;
+		blSort();
+		blRender();
+	}
+	await blEnrichStrays({ force });
+}
+
+/** Names and avatars for blacklisted people who aren't in the blocked list. */
+async function blEnrichStrays({ force = false } = {}) {
+	const strays = blPeople
+		.filter((p) => !p.isBlocked && (!p.resolved || !(p.avatarUrl || avatarCache.has(p.id))))
+		.map((p) => p.id);
+	if (!strays.length) return;
+	try {
+		const res = await send({ type: MSG.GET_USER_CARDS, userIds: strays, refresh: force });
+		if (res?.error || !res?.cards) return;
+		cacheAvatars(res.cards);
+		for (const card of res.cards) blUpsert({ ...card, isBlocked: false });
+		blSort();
+		blRender();
+	} catch {
+		// Leave them as-is; the row already says the name is unavailable.
+	}
+}
+
+$('bl-filter').addEventListener('input', blRender);
+$('bl-refresh').addEventListener('click', () => loadBlocked({ force: true }));
+
+$('bl-add').addEventListener('click', async () => {
+	const input = $('bl-username-input');
+	const name = input.value.trim();
+	if (!name) return;
+
+	flash($('bl-status'), 'Looking up...', 20000);
+	try {
+		const res = await send({ type: MSG.RESOLVE_USERNAMES, usernames: [name] });
+		if (res?.error) throw new Error(res.error);
+		if (!res.users?.length) {
+			flash($('bl-status'), `No Roblox user named "${name}".`, 5000);
+			return;
+		}
+		for (const user of res.users) {
+			const known = blPeople.find((p) => p.id === user.id);
+			blUpsert({
+				id: user.id,
+				name: user.name,
+				displayName: known?.displayName || user.displayName || user.name,
+				resolved: true,
+				isBlocked: known ? known.isBlocked : false,
+			});
+			blIds.add(user.id);
+		}
+		input.value = '';
+		blSort();
+		blRender();
+		blQueueSave();
+		flash($('bl-status'), `Blacklisted ${res.users[0].name}.`);
+		blEnrichStrays();
+	} catch (err) {
+		flash($('bl-status'), String(err.message || err), 6000);
+	}
+});
+
+$('bl-username-input').addEventListener('keydown', (e) => {
+	if (e.key === 'Enter') $('bl-add').click();
+});
+
 // -- init -----------------------------------------------------------------------------
 
 $('theme-slot').innerHTML = themeSwitchHtml();
@@ -572,6 +804,21 @@ initTheme();
 	$('skipSameDisplayName').checked = Boolean(snapshot.settings.skipSameDisplayName);
 	syncAcceptAgeField();
 
+	for (const entry of snapshot.blacklist || []) {
+		blUpsert({
+			id: entry.id,
+			name: entry.name || '',
+			displayName: entry.displayName || entry.name || '',
+			avatarUrl: null,
+			resolved: Boolean(entry.name),
+			isBlocked: false,
+		});
+		blIds.add(entry.id);
+	}
+	blSort();
+	blRender();
+
 	await loadFriends();
 	await enrichStrays();
+	await loadBlocked();
 })();

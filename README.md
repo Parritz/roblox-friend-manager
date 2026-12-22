@@ -20,6 +20,10 @@ The extension never reads, copies or stores your `.ROBLOSECURITY` cookie. It sen
   to every 3 minutes if nothing turns up, and snapping back the moment someone does.
 - **Unfriend everyone** - scans your friends list first, shows *"remove N, keep M"*,
   and waits for you to confirm before removing anything.
+- **Unblock everyone** - reads your blocked list, shows *"unblock N, keep M
+  blacklisted"*, and waits for you to confirm. Use it when you hit Roblox's block
+  limit. Anyone on your **blacklist** stays blocked, and blacklisted people who
+  aren't blocked yet (e.g. added by username) get blocked at the end of the run.
 - **Stop** - halts immediately. Progress is checkpointed, so restarting picks up
   where it left off rather than starting over.
 
@@ -27,6 +31,14 @@ Set up the **keep-list** first, from Settings. It loads your friends list
 automatically; tick anyone who should survive the post-stream cleanup and it saves
 as you go. People who aren't current friends can be added by username and show up
 in the same list with a "not a friend" tag.
+
+### Blacklist
+
+Settings → **Blacklist** lists everyone you currently have blocked. Tick the
+recurring griefers you want blocked permanently, or add someone by username. The
+blacklist is stored by user id, so renaming doesn't get anyone off it. Friend
+requests from blacklisted users are always declined while accepting is on,
+regardless of your accept filters.
 
 ## Tuning
 

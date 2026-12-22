@@ -6,6 +6,7 @@ import { STATUS } from './messages.js';
 const KEYS = {
 	SETTINGS: 'settings',
 	KEEP_LIST: 'keepList',
+	BLACKLIST: 'blacklist',
 	JOB: 'jobState',
 	LOG: 'log',
 };
@@ -76,7 +77,10 @@ export function emptyJobState() {
 		skipped: 0,
 		failed: 0,
 		keptCount: 0,
+		// Unblock job only: blacklisted users the scan found unblocked, to block.
+		blockCount: 0,
 		// Remaining unfriend targets: [{ id, name }]. null until a scan has run.
+		// The unblock job's items also carry `action: 'unblock' | 'block'`.
 		queue: null,
 		// Cached from the scan so a re-scan after eviction doesn't re-ask who we are.
 		userId: null,
@@ -129,7 +133,8 @@ export async function getKeepList() {
 	return Array.isArray(list) ? list : [];
 }
 
-export async function saveKeepList(list) {
+/** Dedupes by id and drops junk. Shared by the keep-list and the blacklist. */
+function cleanUserList(list) {
 	const seen = new Set();
 	const clean = [];
 	for (const entry of list) {
@@ -142,14 +147,36 @@ export async function saveKeepList(list) {
 		clean.push({ id, name, displayName: String(entry.displayName || name) });
 	}
 	clean.sort((a, b) => a.displayName.localeCompare(b.displayName));
+	return clean;
+}
+
+export async function saveKeepList(list) {
+	const clean = cleanUserList(list);
 	await chrome.storage.local.set({ [KEYS.KEEP_LIST]: clean });
+	return clean;
+}
+
+/**
+ * The blacklist: people who stay blocked for good. "Unblock everyone" never
+ * unblocks them, and blocks any of them who aren't blocked yet. Same
+ * { id, name, displayName } shape as the keep-list, and `id` is again the source
+ * of truth - a griefer renaming their account doesn't get them off it.
+ */
+export async function getBlacklist() {
+	const list = await get(KEYS.BLACKLIST, []);
+	return Array.isArray(list) ? list : [];
+}
+
+export async function saveBlacklist(list) {
+	const clean = cleanUserList(list);
+	await chrome.storage.local.set({ [KEYS.BLACKLIST]: clean });
 	return clean;
 }
 
 /** Upgrade old checkpoints and repair invalid counters before doing arithmetic. */
 export function normalizeJobState(state) {
 	const next = { ...emptyJobState(), ...state };
-	for (const field of ['total', 'done', 'declined', 'skipped', 'failed', 'keptCount', 'rateLimitHits']) {
+	for (const field of ['total', 'done', 'declined', 'skipped', 'failed', 'keptCount', 'blockCount', 'rateLimitHits']) {
 		const value = Number(next[field]);
 		next[field] = Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
 	}

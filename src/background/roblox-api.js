@@ -12,6 +12,14 @@ const FRIENDS = 'https://friends.roblox.com/v1';
 const USERS = 'https://users.roblox.com/v1';
 const THUMBNAILS = 'https://thumbnails.roblox.com/v1';
 const PROFILES = 'https://apis.roblox.com/user-profile-api/v1/user/profiles/get-profiles';
+// Replaced accountsettings.roblox.com's block endpoints in mid-2025.
+const BLOCKING = 'https://apis.roblox.com/user-blocking-api/v1';
+
+// get-blocked-users serves at most 50 ids a page.
+const BLOCKED_PAGE_SIZE = 50;
+// Runaway guard on the blocked-list walk. Roblox caps how many people you can
+// block far below 50 pages' worth, so this only ever trips on a cycling cursor.
+const MAX_BLOCKED_PAGES = 40;
 
 // Both /v1/users and the thumbnails API top out around 100 ids per call.
 const BATCH = 100;
@@ -377,6 +385,48 @@ export class RobloxApi {
 			signal,
 
 		});
+	}
+
+	/**
+	 * Every user id you have blocked, in the order Roblox lists them.
+	 * The page body is { data: { blockedUserIds: [...], cursor } }; read loosely,
+	 * like the friends pages, so a casing change can't silently cut it short.
+	 * @returns {Promise<number[]>}
+	 */
+	async getBlockedUserIds(signal) {
+		const ids = [];
+		const seen = new Set();
+		const seenCursors = new Set();
+		let cursor = '';
+		for (let page = 0; page < MAX_BLOCKED_PAGES; page++) {
+			const url =
+				`${BLOCKING}/users/get-blocked-users?count=${BLOCKED_PAGE_SIZE}` +
+				`&cursor=${encodeURIComponent(cursor)}`;
+			const body = await this.request(url, { signal, kind: 'read' });
+			const data = pickKey(body, ['data']) || body;
+			const pageIds = pickKey(data, ['blockedUserIds', 'blockedUsers']) || [];
+			let added = 0;
+			for (const entry of Array.isArray(pageIds) ? pageIds : []) {
+				const id = Number(typeof entry === 'object' ? pickKey(entry, ['userId', 'id']) : entry);
+				if (!Number.isFinite(id) || id <= 0 || seen.has(id)) continue;
+				seen.add(id);
+				ids.push(id);
+				added++;
+			}
+			const next = pickKey(data, ['cursor', 'nextCursor', 'nextPageCursor']);
+			if (!added || typeof next !== 'string' || !next || seenCursors.has(next)) break;
+			seenCursors.add(next);
+			cursor = next;
+		}
+		return ids;
+	}
+
+	unblockUser(userId, signal) {
+		return this.request(`${BLOCKING}/users/${userId}/unblock-user`, { method: 'POST', signal });
+	}
+
+	blockUser(userId, signal) {
+		return this.request(`${BLOCKING}/users/${userId}/block-user`, { method: 'POST', signal });
 	}
 
 	/** Roblox's own friend total. Cheap, and the authority on how much is missing. */

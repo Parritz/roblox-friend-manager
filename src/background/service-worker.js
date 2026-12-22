@@ -5,7 +5,7 @@
 // a keep-alive alarm pokes the worker while a job is running, and any wake-up
 // re-enters an interrupted job from its checkpoint.
 
-import { MSG, JOB, STATUS } from '../shared/messages.js';
+import { MSG, JOB, STATUS, CONFIRM_JOBS } from '../shared/messages.js';
 import * as store from '../shared/storage.js';
 import { UserCache } from '../shared/user-cache.js';
 import { Limiter } from './limiter.js';
@@ -13,6 +13,7 @@ import { RobloxApi } from './roblox-api.js';
 import { isAbort } from './errors.js';
 import { runAcceptJob } from './jobs/accept-requests.js';
 import { scanUnfriendTargets, drainUnfriendQueue } from './jobs/unfriend.js';
+import { scanUnblockTargets, drainUnblockQueue } from './jobs/unblock.js';
 import { runAutoTrimJob, trimPlan } from './jobs/auto-trim.js';
 
 const KEEPALIVE_ALARM = 'rfm-keepalive';
@@ -147,10 +148,11 @@ async function startJob(jobType, { confirmed = false, watch = false } = {}) {
 	const { settings, api: client } = await services();
 	let state = await store.getJobState();
 
+	const needsConfirm = CONFIRM_JOBS.includes(jobType);
 	const resuming =
 		state.jobType === jobType &&
 		(state.status === STATUS.RUNNING ||
-			(jobType === JOB.UNFRIEND && state.status === STATUS.AWAITING_CONFIRM && confirmed));
+			(needsConfirm && state.status === STATUS.AWAITING_CONFIRM && confirmed));
 
 	if (!resuming) {
 		state = store.emptyJobState();
@@ -173,6 +175,10 @@ async function startJob(jobType, { confirmed = false, watch = false } = {}) {
 		readSettings: store.getSettings,
 		cache: userCache,
 		keepList: await store.getKeepList(),
+		blacklist: await store.getBlacklist(),
+		// Re-read per page by long accept sessions, so a griefer added mid-watch is
+		// declined from then on rather than from the next Start.
+		readBlacklist: store.getBlacklist,
 		signal: controller.signal,
 		log: (level, message) => log(level, message),
 		commit: () => commitState(state),
@@ -181,7 +187,7 @@ async function startJob(jobType, { confirmed = false, watch = false } = {}) {
 		maybeTrim: jobType === JOB.ACCEPT ? () => trimWithinJob(state) : null,
 	};
 
-	state.status = jobType === JOB.UNFRIEND && !confirmed ? STATUS.SCANNING : STATUS.RUNNING;
+	state.status = needsConfirm && !confirmed ? STATUS.SCANNING : STATUS.RUNNING;
 	state.message = '';
 	await commitState(state);
 	await chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
@@ -192,6 +198,14 @@ async function startJob(jobType, { confirmed = false, watch = false } = {}) {
 				await runAutoTrimJob(ctx);
 			} else if (jobType === JOB.ACCEPT) {
 				await runAcceptJob(ctx, { watch: watching });
+			} else if (jobType === JOB.UNBLOCK) {
+				if (!confirmed) {
+					await scanUnblockTargets(ctx);
+					return; // stop at AWAITING_CONFIRM; the user has to say yes
+				}
+				state.status = STATUS.RUNNING;
+				await commitState(state);
+				await drainUnblockQueue(ctx);
 			} else if (!confirmed) {
 				await scanUnfriendTargets(ctx);
 				return; // stop at AWAITING_CONFIRM; the user has to say yes
@@ -379,7 +393,8 @@ async function syncAutoTrimAlarm() {
 }
 
 function summarize(state) {
-	const parts = [`${state.done} ${state.jobType === JOB.ACCEPT ? 'accepted' : 'done'}`];
+	const doneLabel = { [JOB.ACCEPT]: 'accepted', [JOB.UNBLOCK]: 'unblocked or blocked' };
+	const parts = [`${state.done} ${doneLabel[state.jobType] || 'done'}`];
 	if (state.declined) parts.push(`${state.declined} declined`);
 	if (state.skipped) parts.push(`${state.skipped} skipped`);
 	if (state.failed) parts.push(`${state.failed} failed`);
@@ -419,6 +434,7 @@ async function handle(msg) {
 				state: await store.getJobState(),
 				log: await store.getLog(),
 				keepList: await store.getKeepList(),
+				blacklist: await store.getBlacklist(),
 				settings: await store.getSettings(),
 				capabilities: { declineFilteredRequests: true },
 				transport: 'direct',
@@ -504,6 +520,21 @@ async function handle(msg) {
 
 		case MSG.SAVE_KEEP_LIST:
 			return { keepList: await store.saveKeepList(msg.keepList) };
+
+		case MSG.LIST_BLOCKED: {
+			// Shares the paced read queue with any running job, like LIST_FRIENDS.
+			const { api: client } = await services();
+			await client.getAuthenticatedUser(); // binds the name cache to this account
+			const ids = await client.getBlockedUserIds();
+			const cards = await client.getUserCards(ids, undefined, null, {
+				bypassCache: Boolean(msg.refresh),
+			});
+			await flushCache();
+			return { blocked: cards.cards || [], diagnostics: cards.diagnostics };
+		}
+
+		case MSG.SAVE_BLACKLIST:
+			return { blacklist: await store.saveBlacklist(msg.blacklist) };
 
 		case MSG.CLEAR_LOG:
 			await store.clearLog();
